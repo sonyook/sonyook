@@ -98,6 +98,7 @@ jobs:
           import com.getcapacitor.PluginCall;
           import com.getcapacitor.PluginMethod;
           import com.getcapacitor.annotation.CapacitorPlugin;
+          import com.yausername.ffmpeg.FFmpeg;
           import com.yausername.youtubedl_android.YoutubeDL;
           import com.yausername.youtubedl_android.YoutubeDLRequest;
           import com.yausername.youtubedl_android.mapper.VideoInfo;
@@ -113,6 +114,7 @@ jobs:
               private synchronized void ensureInit() throws Exception {
                   if (ready) return;
                   YoutubeDL.getInstance().init(getContext());
+                  FFmpeg.getInstance().init(getContext());
                   ready = true;
                   try {
                       Class<?> uc = Class.forName("com.yausername.youtubedl_android.YoutubeDL$UpdateChannel");
@@ -155,11 +157,14 @@ jobs:
                               YoutubeDLRequest req = new YoutubeDLRequest(url);
                               req.addOption("--no-playlist");
                               req.addOption("-f", "bestaudio[ext=m4a]/bestaudio");
+                              req.addOption("-x");
+                              req.addOption("--audio-format", "wav");
+                              req.addOption("--postprocessor-args", "ffmpeg:-ar 44100 -ac 2");
                               req.addOption("-o", d.getAbsolutePath() + "/audio.%(ext)s");
                               YoutubeDL.getInstance().execute(req, null, (Function3<Float, Long, String, Unit>) null);
                               File[] got = d.listFiles();
                               File audio = null;
-                              if (got != null) for (File f : got) if (f.getName().startsWith("audio.") && !f.getName().endsWith(".part")) audio = f;
+                              if (got != null) for (File f : got) if (f.getName().equals("audio.wav")) audio = f;
                               if (audio == null) { call.reject("음원 파일을 만들지 못했습니다."); return; }
                               String name = audio.getName();
                               JSObject res = new JSObject();
@@ -185,6 +190,473 @@ jobs:
               }
           }
           JAVAEOF
+          cat > $J/SepPlugin.java <<'JAVAEOF'
+          package com.sonyook.singcoach;
+
+          import android.view.WindowManager;
+          import ai.onnxruntime.OnnxTensor;
+          import ai.onnxruntime.OrtEnvironment;
+          import ai.onnxruntime.OrtSession;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.FloatBuffer;
+          import java.util.Collections;
+
+          @CapacitorPlugin(name = "Sep")
+          public class SepPlugin extends Plugin {
+              static final String MODEL_URL = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Kim_Vocal_2.onnx";
+              static final long MODEL_MIN = 60000000L;
+
+              private File modelFile() {
+                  File d = new File(getContext().getFilesDir(), "models");
+                  d.mkdirs();
+                  return new File(d, "Kim_Vocal_2.onnx");
+              }
+
+              private File songDir(String id) {
+                  File d = new File(new File(getContext().getFilesDir(), "songs"), id);
+                  d.mkdirs();
+                  return d;
+              }
+
+              private void progress(String stage, double a, double b) {
+                  JSObject o = new JSObject();
+                  o.put("stage", stage);
+                  o.put("done", a);
+                  o.put("total", b);
+                  notifyListeners("sepProgress", o);
+              }
+
+              private void keepOn(final boolean on) {
+                  try {
+                      getActivity().runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (on) getActivity().getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                              else getActivity().getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                          }
+                      });
+                  } catch (Throwable t) { }
+              }
+
+              @PluginMethod
+              public void modelStatus(PluginCall call) {
+                  File f = modelFile();
+                  JSObject r = new JSObject();
+                  r.put("ready", f.exists() && f.length() > MODEL_MIN);
+                  call.resolve(r);
+              }
+
+              @PluginMethod
+              public void downloadModel(final PluginCall call) {
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              File f = modelFile();
+                              if (f.exists() && f.length() > MODEL_MIN) { call.resolve(); return; }
+                              File part = new File(f.getParentFile(), "model.part");
+                              HttpURLConnection c = (HttpURLConnection) new URL(MODEL_URL).openConnection();
+                              c.setConnectTimeout(20000);
+                              c.setReadTimeout(30000);
+                              c.setInstanceFollowRedirects(true);
+                              c.connect();
+                              if (c.getResponseCode() != 200) { call.reject("모델 서버 응답 오류: " + c.getResponseCode()); return; }
+                              long total = c.getContentLengthLong();
+                              InputStream in = c.getInputStream();
+                              FileOutputStream out = new FileOutputStream(part);
+                              byte[] buf = new byte[1 << 16];
+                              long got = 0, last = 0;
+                              int n;
+                              while ((n = in.read(buf)) > 0) {
+                                  out.write(buf, 0, n);
+                                  got += n;
+                                  if (got - last > 2000000) { last = got; progress("model", got, total); }
+                              }
+                              out.close(); in.close();
+                              if (part.length() < MODEL_MIN) { call.reject("모델을 끝까지 받지 못했습니다."); return; }
+                              if (f.exists()) f.delete();
+                              part.renameTo(f);
+                              progress("model", total, total);
+                              call.resolve();
+                          } catch (Throwable t) {
+                              call.reject("모델 내려받기 실패: " + t.getMessage());
+                          }
+                      }
+                  }).start();
+              }
+
+              @PluginMethod
+              public void separate(final PluginCall call) {
+                  final String id = call.getString("id");
+                  final String path = call.getString("path");
+                  if (id == null || path == null) { call.reject("입력이 없습니다."); return; }
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          keepOn(true);
+                          try {
+                              int[] rate = new int[1];
+                              float[][] w = AudioUtil.readWav(new File(path), rate);
+                              float[] mixL = w[0], mixR = w[1];
+                              if (rate[0] != 44100) {
+                                  mixL = AudioUtil.resampleLinear(mixL, rate[0], 44100);
+                                  mixR = AudioUtil.resampleLinear(mixR, rate[0], 44100);
+                              }
+                              w = null;
+                              final OrtEnvironment env = OrtEnvironment.getEnvironment();
+                              OrtSession.SessionOptions so = new OrtSession.SessionOptions();
+                              so.setIntraOpNumThreads(4);
+                              final OrtSession session = env.createSession(modelFile().getAbsolutePath(), so);
+                              Mdx mdx = new Mdx();
+                              float[][] voc = mdx.separate(mixL, mixR, new Mdx.Runner() {
+                                  @Override
+                                  public float[] run(float[] in) throws Exception {
+                                      OnnxTensor t = OnnxTensor.createTensor(env, FloatBuffer.wrap(in), new long[] { 1, 4, 3072, 256 });
+                                      try {
+                                          OrtSession.Result res = session.run(Collections.singletonMap("input", t));
+                                          try {
+                                              OnnxTensor o = (OnnxTensor) res.get(0);
+                                              FloatBuffer fb = o.getFloatBuffer();
+                                              float[] out = new float[fb.remaining()];
+                                              fb.get(out);
+                                              return out;
+                                          } finally { res.close(); }
+                                      } finally { t.close(); }
+                                  }
+                              }, new Mdx.Progress() {
+                                  @Override
+                                  public void on(int k, int n) { progress("sep", k, n); }
+                              });
+                              session.close();
+                              int n = mixL.length;
+                              File dir = songDir(id);
+                              // 보컬: 16kHz 모노 (멜로디 분석용)
+                              float[] mono = new float[n];
+                              for (int i = 0; i < n; i++) mono[i] = 0.5f * (voc[0][i] + voc[1][i]);
+                              float[] v16 = AudioUtil.resampleSinc(mono, 44100, 16000);
+                              mono = null;
+                              File vf = new File(dir, "vocals16k.wav");
+                              AudioUtil.writeWav(vf, new float[][] { v16 }, 16000);
+                              // 반주(MR): 원곡 - 보컬, 22.05kHz 스테레오
+                              int m = n / 2;
+                              float[] mL = new float[m], mR = new float[m];
+                              for (int i = 0; i < m; i++) {
+                                  int j = 2 * i;
+                                  mL[i] = 0.5f * ((mixL[j] - voc[0][j]) + (mixL[j + 1] - voc[0][j + 1]));
+                                  mR[i] = 0.5f * ((mixR[j] - voc[1][j]) + (mixR[j + 1] - voc[1][j + 1]));
+                              }
+                              File mf = new File(dir, "mr.wav");
+                              AudioUtil.writeWav(mf, new float[][] { mL, mR }, 22050);
+                              new File(path).delete();
+                              JSObject res = new JSObject();
+                              res.put("vocalPath", vf.getAbsolutePath());
+                              res.put("mrPath", mf.getAbsolutePath());
+                              res.put("seconds", n / 44100.0);
+                              call.resolve(res);
+                          } catch (Throwable t) {
+                              String msg = String.valueOf(t.getMessage());
+                              if (msg.length() > 300) msg = msg.substring(0, 300);
+                              call.reject("분리 실패: " + msg);
+                          } finally {
+                              keepOn(false);
+                          }
+                      }
+                  }).start();
+              }
+
+              @PluginMethod
+              public void deleteSong(PluginCall call) {
+                  String id = call.getString("id");
+                  if (id != null && id.matches("[A-Za-z0-9_-]+")) {
+                      File d = new File(new File(getContext().getFilesDir(), "songs"), id);
+                      File[] fs = d.listFiles();
+                      if (fs != null) for (File f : fs) f.delete();
+                      d.delete();
+                  }
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void songPath(PluginCall call) {
+                  String id = call.getString("id");
+                  String kind = call.getString("kind");
+                  JSObject r = new JSObject();
+                  if (id != null && id.matches("[A-Za-z0-9_-]+") && kind != null && (kind.equals("mr") || kind.equals("vocals16k"))) {
+                      File f = new File(songDir(id), kind + ".wav");
+                      r.put("path", f.getAbsolutePath());
+                      r.put("exists", f.exists());
+                  } else r.put("exists", false);
+                  call.resolve(r);
+              }
+          }
+          JAVAEOF
+          cat > $J/Mdx.java <<'JAVAEOF'
+          package com.sonyook.singcoach;
+
+          /** MDX-Net(Kim_Vocal_2) 보컬 분리용 STFT/iSTFT와 구간 처리. 44.1kHz 스테레오. */
+          public class Mdx {
+              public interface Runner { float[] run(float[] in) throws Exception; }
+              public interface Progress { void on(int k, int n); }
+
+              static final int N_FFT = 7680, HOP = 1024, DIM_F = 3072, DIM_T = 256;
+              static final double COMP = 1.009;
+              public static final int CH = HOP * (DIM_T - 1), TRIM = N_FFT >> 1, GEN = CH - 2 * TRIM;
+              static final int NB = N_FFT / 2 + 1, M = 16384;
+
+              final double[] win = new double[N_FFT];
+              final double[] chirpC = new double[N_FFT], chirpS = new double[N_FFT];
+              final double[] cosT = new double[M / 2], sinT = new double[M / 2];
+              final int[] rev = new int[M];
+              final double[] bR = new double[M], bI = new double[M];
+              final double[] aR = new double[M], aI = new double[M];
+              final double[] wsum = new double[HOP * (DIM_T - 1) + N_FFT];
+              final double[] acc = new double[HOP * (DIM_T - 1) + N_FFT];
+              final double[] tr = new double[N_FFT], ti = new double[N_FFT], yr = new double[N_FFT], yi = new double[N_FFT];
+              final double[] sr = new double[N_FFT], si = new double[N_FFT];
+
+              public Mdx() {
+                  for (int i = 0; i < N_FFT; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N_FFT);
+                  for (int n = 0; n < N_FFT; n++) {
+                      double a = Math.PI * (((long) n * n) % (2L * N_FFT)) / N_FFT;
+                      chirpC[n] = Math.cos(a); chirpS[n] = Math.sin(a);
+                  }
+                  for (int i = 0; i < M / 2; i++) { cosT[i] = Math.cos(2 * Math.PI * i / M); sinT[i] = Math.sin(2 * Math.PI * i / M); }
+                  int bits = Integer.numberOfTrailingZeros(M);
+                  for (int i = 0; i < M; i++) { int r = 0; for (int b = 0; b < bits; b++) if ((i & (1 << b)) != 0) r |= 1 << (bits - 1 - b); rev[i] = r; }
+                  bR[0] = chirpC[0]; bI[0] = chirpS[0];
+                  for (int n = 1; n < N_FFT; n++) { bR[n] = bR[M - n] = chirpC[n]; bI[n] = bI[M - n] = chirpS[n]; }
+                  fft(bR, bI, false);
+                  for (int t = 0; t < DIM_T; t++) for (int n = 0; n < N_FFT; n++) wsum[t * HOP + n] += win[n] * win[n];
+              }
+
+              void fft(double[] re, double[] im, boolean inv) {
+                  for (int i = 0; i < M; i++) { int j = rev[i]; if (j > i) { double t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+                  for (int size = 2; size <= M; size <<= 1) {
+                      int half = size >> 1, step = M / size;
+                      for (int s = 0; s < M; s += size) {
+                          for (int k = 0, t = 0; k < half; k++, t += step) {
+                              double wr = cosT[t], wi = inv ? sinT[t] : -sinT[t];
+                              int a = s + k, b = a + half;
+                              double xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
+                              re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+                          }
+                      }
+                  }
+                  if (inv) for (int i = 0; i < M; i++) { re[i] /= M; im[i] /= M; }
+              }
+
+              void dft(double[] xr, double[] xi, double[] outR, double[] outI, boolean inv) {
+                  double sgn = inv ? 1 : -1;
+                  java.util.Arrays.fill(aR, 0); java.util.Arrays.fill(aI, 0);
+                  for (int n = 0; n < N_FFT; n++) {
+                      double cr = chirpC[n], ci = sgn * chirpS[n];
+                      aR[n] = xr[n] * cr - xi[n] * ci; aI[n] = xr[n] * ci + xi[n] * cr;
+                  }
+                  fft(aR, aI, false);
+                  for (int k = 0; k < M; k++) {
+                      double fr = bR[k], fi = bI[k];
+                      if (inv) { int j = (M - k) & (M - 1); fr = bR[j]; fi = -bI[j]; }
+                      double r = aR[k] * fr - aI[k] * fi, i2 = aR[k] * fi + aI[k] * fr;
+                      aR[k] = r; aI[k] = i2;
+                  }
+                  fft(aR, aI, true);
+                  for (int k = 0; k < N_FFT; k++) {
+                      double cr = chirpC[k], ci = sgn * chirpS[k];
+                      outR[k] = aR[k] * cr - aI[k] * ci; outI[k] = aR[k] * ci + aI[k] * cr;
+                  }
+              }
+
+              void stftChannel(float[] x, int chan, float[] out) {
+                  for (int t = 0; t < DIM_T; t++) {
+                      int start = t * HOP - (N_FFT >> 1);
+                      for (int n = 0; n < N_FFT; n++) {
+                          int p = start + n;
+                          if (p < 0) p = -p; else if (p >= CH) p = 2 * (CH - 1) - p;
+                          tr[n] = x[p] * win[n]; ti[n] = 0;
+                      }
+                      dft(tr, ti, yr, yi, false);
+                      for (int f = 0; f < DIM_F; f++) {
+                          out[((chan * 2) * DIM_F + f) * DIM_T + t] = (float) yr[f];
+                          out[((chan * 2 + 1) * DIM_F + f) * DIM_T + t] = (float) yi[f];
+                      }
+                  }
+              }
+
+              void istftChannel(float[] o, int chan, float[] out) {
+                  java.util.Arrays.fill(acc, 0);
+                  for (int t = 0; t < DIM_T; t++) {
+                      java.util.Arrays.fill(sr, 0); java.util.Arrays.fill(si, 0);
+                      for (int f = 0; f < DIM_F; f++) {
+                          sr[f] = o[((chan * 2) * DIM_F + f) * DIM_T + t];
+                          si[f] = o[((chan * 2 + 1) * DIM_F + f) * DIM_T + t];
+                      }
+                      for (int f = 1; f < N_FFT - NB + 1; f++) { sr[N_FFT - f] = sr[f]; si[N_FFT - f] = -si[f]; }
+                      sr[NB - 1] = 0; si[NB - 1] = 0;
+                      dft(sr, si, yr, yi, true);
+                      int base = t * HOP;
+                      for (int n = 0; n < N_FFT; n++) acc[base + n] += (yr[n] / N_FFT) * win[n];
+                  }
+                  for (int i = 0; i < CH; i++) { int k = i + (N_FFT >> 1); out[i] = (float) (acc[k] / Math.max(wsum[k], 1e-11)); }
+              }
+
+              /** mixL/mixR → 보컬 L/R (같은 길이). */
+              public float[][] separate(float[] mixL, float[] mixR, Runner run, Progress prog) throws Exception {
+                  int n = mixL.length;
+                  int pad = GEN + TRIM - (n % GEN);
+                  int limit = n + pad - GEN + TRIM;
+                  int nChunks = (limit + GEN - 1) / GEN;
+                  float[] outL = new float[n], outR = new float[n];
+                  float[] inp = new float[4 * DIM_F * DIM_T];
+                  float[] cl = new float[CH], cr = new float[CH], wl = new float[CH], wr = new float[CH];
+                  int k = 0;
+                  for (int i = 0; i < limit; i += GEN) {
+                      for (int j = 0; j < CH; j++) {
+                          int s = i + j - TRIM;
+                          boolean ok = s >= 0 && s < n;
+                          cl[j] = ok ? mixL[s] : 0; cr[j] = ok ? mixR[s] : 0;
+                      }
+                      java.util.Arrays.fill(inp, 0);
+                      stftChannel(cl, 0, inp); stftChannel(cr, 1, inp);
+                      float[] o = run.run(inp);
+                      istftChannel(o, 0, wl); istftChannel(o, 1, wr);
+                      for (int j = TRIM; j < CH - TRIM; j++) {
+                          int s = i + j - TRIM;
+                          if (s >= 0 && s < n) { outL[s] = (float) (wl[j] * COMP); outR[s] = (float) (wr[j] * COMP); }
+                      }
+                      k++;
+                      if (prog != null) prog.on(k, nChunks);
+                  }
+                  return new float[][] { outL, outR };
+              }
+          }
+          JAVAEOF
+          cat > $J/AudioUtil.java <<'JAVAEOF'
+          package com.sonyook.singcoach;
+
+          import java.io.*;
+
+          public class AudioUtil {
+              /** 16bit PCM WAV 읽기 → [채널][샘플], rate[0]에 샘플레이트. 모노면 두 채널에 복사. */
+              public static float[][] readWav(File f, int[] rate) throws IOException {
+                  try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+                      byte[] h = new byte[12];
+                      r.readFully(h);
+                      if (h[0] != 'R' || h[1] != 'I') throw new IOException("WAV 형식이 아닙니다.");
+                      int ch = 2, sr = 44100, bits = 16;
+                      long dataPos = -1, dataLen = 0;
+                      byte[] c = new byte[8];
+                      while (r.getFilePointer() + 8 <= r.length()) {
+                          r.readFully(c);
+                          long len = (c[4] & 0xFFL) | (c[5] & 0xFFL) << 8 | (c[6] & 0xFFL) << 16 | (c[7] & 0xFFL) << 24;
+                          String id = new String(c, 0, 4, "US-ASCII");
+                          if (id.equals("fmt ")) {
+                              byte[] b = new byte[(int) len];
+                              r.readFully(b);
+                              ch = (b[2] & 0xFF) | (b[3] & 0xFF) << 8;
+                              sr = (b[4] & 0xFF) | (b[5] & 0xFF) << 8 | (b[6] & 0xFF) << 16 | (b[7] & 0xFF) << 24;
+                              bits = (b[14] & 0xFF) | (b[15] & 0xFF) << 8;
+                          } else if (id.equals("data")) {
+                              dataPos = r.getFilePointer();
+                              dataLen = (len == 0xFFFFFFFFL || dataPos + len > r.length()) ? r.length() - dataPos : len;
+                              break;
+                          } else {
+                              r.seek(r.getFilePointer() + len + (len & 1));
+                          }
+                      }
+                      if (dataPos < 0) throw new IOException("WAV 데이터가 없습니다.");
+                      if (bits != 16) throw new IOException("16비트 WAV만 지원합니다.");
+                      int frames = (int) (dataLen / (2L * ch));
+                      float[][] out = new float[2][frames];
+                      r.seek(dataPos);
+                      byte[] buf = new byte[1 << 16];
+                      int pos = 0;
+                      int frameBytes = 2 * ch;
+                      long remaining = (long) frames * frameBytes;
+                      while (remaining > 0) {
+                          int want = (int) Math.min(buf.length - (buf.length % frameBytes), remaining);
+                          r.readFully(buf, 0, want);
+                          for (int i = 0; i + frameBytes <= want; i += frameBytes) {
+                              float l = (short) ((buf[i] & 0xFF) | buf[i + 1] << 8) / 32768f;
+                              float rr = ch > 1 ? (short) ((buf[i + 2] & 0xFF) | buf[i + 3] << 8) / 32768f : l;
+                              out[0][pos] = l; out[1][pos] = rr; pos++;
+                          }
+                          remaining -= want;
+                      }
+                      rate[0] = sr;
+                      return out;
+                  }
+              }
+
+              /** 선형 보간 리샘플(원본 속도 맞추기용). */
+              public static float[] resampleLinear(float[] x, int from, int to) {
+                  if (from == to) return x;
+                  int n = (int) ((long) x.length * to / from);
+                  float[] y = new float[n];
+                  double step = (double) from / to;
+                  for (int i = 0; i < n; i++) {
+                      double p = i * step; int k = (int) p; double fr = p - k;
+                      float a = x[Math.min(k, x.length - 1)], b = x[Math.min(k + 1, x.length - 1)];
+                      y[i] = (float) (a + (b - a) * fr);
+                  }
+                  return y;
+              }
+
+              /** 창 싱크 저역통과 리샘플 (다운샘플용). */
+              public static float[] resampleSinc(float[] x, int from, int to) {
+                  int n = (int) ((long) x.length * to / from);
+                  float[] y = new float[n];
+                  double ratio = (double) from / to;
+                  double cutoff = 0.45 * Math.min(1.0, (double) to / from) * 2; // 정규화(나이퀴스트=1)
+                  double fc = cutoff / 2; // 사이클/샘플(원본 기준)
+                  int half = 24;
+                  double scale = Math.min(1.0, (double) to / from);
+                  for (int i = 0; i < n; i++) {
+                      double c = i * ratio;
+                      int k0 = (int) Math.floor(c) - (int) (half / scale), k1 = (int) Math.floor(c) + (int) (half / scale) + 1;
+                      double acc = 0, ws = 0;
+                      for (int k = k0; k <= k1; k++) {
+                          if (k < 0 || k >= x.length) continue;
+                          double d = (k - c) * scale;
+                          double sinc = d == 0 ? 1 : Math.sin(Math.PI * 0.9 * d) / (Math.PI * 0.9 * d);
+                          double w = 0.5 + 0.5 * Math.cos(Math.PI * d / half);
+                          if (Math.abs(d) > half) continue;
+                          double v = sinc * w * 0.9;
+                          acc += x[k] * v; ws += v;
+                      }
+                      y[i] = (float) (ws != 0 ? acc / ws : 0);
+                  }
+                  return y;
+              }
+
+              public static void writeWav(File f, float[][] ch, int rate) throws IOException {
+                  int c = ch.length, n = ch[0].length;
+                  try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(f), 1 << 16))) {
+                      int dataLen = n * c * 2;
+                      o.writeBytes("RIFF"); o.writeInt(Integer.reverseBytes(36 + dataLen)); o.writeBytes("WAVEfmt ");
+                      o.writeInt(Integer.reverseBytes(16)); o.writeShort(Short.reverseBytes((short) 1)); o.writeShort(Short.reverseBytes((short) c));
+                      o.writeInt(Integer.reverseBytes(rate)); o.writeInt(Integer.reverseBytes(rate * c * 2));
+                      o.writeShort(Short.reverseBytes((short) (c * 2))); o.writeShort(Short.reverseBytes((short) 16));
+                      o.writeBytes("data"); o.writeInt(Integer.reverseBytes(dataLen));
+                      for (int i = 0; i < n; i++) {
+                          for (int k = 0; k < c; k++) {
+                              float v = ch[k][i];
+                              if (v > 1f) v = 1f; else if (v < -1f) v = -1f;
+                              o.writeShort(Short.reverseBytes((short) Math.round(v * 32767f)));
+                          }
+                      }
+                  }
+              }
+          }
+          JAVAEOF
           cat > $J/MainActivity.java <<'JAVAEOF'
           package com.sonyook.singcoach;
 
@@ -195,14 +667,17 @@ jobs:
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   registerPlugin(YtAudioPlugin.class);
+                  registerPlugin(SepPlugin.class);
                   super.onCreate(savedInstanceState);
               }
           }
           JAVAEOF
           sed -i 's#minSdkVersion = .*#minSdkVersion = 24#' android/variables.gradle
-          sed -i 's#<application#<application android:extractNativeLibs="true"#' android/app/src/main/AndroidManifest.xml
-          sed -i '0,/^dependencies {/s##dependencies {\n    implementation "io.github.junkfood02.youtubedl-android:library:0.17.4"#' android/app/build.gradle
+          sed -i 's#<application#<application android:extractNativeLibs="true" android:largeHeap="true"#' android/app/src/main/AndroidManifest.xml
+          sed -i '0,/^dependencies {/s##dependencies {\n    implementation "io.github.junkfood02.youtubedl-android:library:0.17.4"\n    implementation "io.github.junkfood02.youtubedl-android:ffmpeg:0.17.4"\n    implementation "com.microsoft.onnxruntime:onnxruntime-android:1.20.0"#' android/app/build.gradle
           sed -i '0,/^android {/s##android {\n    packagingOptions { jniLibs { useLegacyPackaging = true } }#' android/app/build.gradle
+          sed -i '0,/defaultConfig {/s##defaultConfig {\n        ndk { abiFilters "arm64-v8a" }#' android/app/build.gradle
+          echo "org.gradle.jvmargs=-Xmx3g" >> android/gradle.properties
           npx cap sync android
 
       - name: APK 빌드
