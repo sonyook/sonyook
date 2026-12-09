@@ -88,6 +88,121 @@ jobs:
           npx cap add android
           sed -i 's#<string name="app_name">.*</string>#<string name="app_name">노래 연습 코치</string>#' android/app/src/main/res/values/strings.xml
           sed -i 's#</manifest>#<uses-permission android:name="android.permission.RECORD_AUDIO" /><uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" /></manifest>#' android/app/src/main/AndroidManifest.xml
+          J=android/app/src/main/java/com/sonyook/singcoach
+          mkdir -p $J
+          cat > $J/YtAudioPlugin.java <<'JAVAEOF'
+          package com.sonyook.singcoach;
+
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import com.yausername.youtubedl_android.YoutubeDL;
+          import com.yausername.youtubedl_android.YoutubeDLRequest;
+          import com.yausername.youtubedl_android.mapper.VideoInfo;
+          import java.io.File;
+          import java.lang.reflect.Method;
+          import kotlin.Unit;
+          import kotlin.jvm.functions.Function3;
+
+          @CapacitorPlugin(name = "YtAudio")
+          public class YtAudioPlugin extends Plugin {
+              private boolean ready = false;
+
+              private synchronized void ensureInit() throws Exception {
+                  if (ready) return;
+                  YoutubeDL.getInstance().init(getContext());
+                  ready = true;
+                  try {
+                      Class<?> uc = Class.forName("com.yausername.youtubedl_android.YoutubeDL$UpdateChannel");
+                      Object ch = null;
+                      for (Class<?> c : uc.getDeclaredClasses()) {
+                          if (c.getSimpleName().equals("_STABLE")) ch = c.getField("INSTANCE").get(null);
+                      }
+                      if (ch == null) {
+                          try { ch = uc.getField("_STABLE").get(null); } catch (Throwable t) { }
+                      }
+                      if (ch != null) {
+                          Method m = YoutubeDL.class.getMethod("updateYoutubeDL", android.content.Context.class, uc);
+                          m.invoke(YoutubeDL.getInstance(), getContext(), ch);
+                      }
+                  } catch (Throwable t) {
+                  }
+              }
+
+              private File dir() {
+                  File d = new File(getContext().getCacheDir(), "yt");
+                  d.mkdirs();
+                  return d;
+              }
+
+              @PluginMethod
+              public void download(final PluginCall call) {
+                  final String url = call.getString("url");
+                  if (url == null || url.isEmpty()) { call.reject("링크가 없습니다."); return; }
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              ensureInit();
+                              File d = dir();
+                              File[] old = d.listFiles();
+                              if (old != null) for (File f : old) f.delete();
+                              YoutubeDLRequest infoReq = new YoutubeDLRequest(url);
+                              infoReq.addOption("--no-playlist");
+                              VideoInfo vi = YoutubeDL.getInstance().getInfo(infoReq);
+                              YoutubeDLRequest req = new YoutubeDLRequest(url);
+                              req.addOption("--no-playlist");
+                              req.addOption("-f", "bestaudio[ext=m4a]/bestaudio");
+                              req.addOption("-o", d.getAbsolutePath() + "/audio.%(ext)s");
+                              YoutubeDL.getInstance().execute(req, null, (Function3<Float, Long, String, Unit>) null);
+                              File[] got = d.listFiles();
+                              File audio = null;
+                              if (got != null) for (File f : got) if (f.getName().startsWith("audio.") && !f.getName().endsWith(".part")) audio = f;
+                              if (audio == null) { call.reject("음원 파일을 만들지 못했습니다."); return; }
+                              String name = audio.getName();
+                              JSObject res = new JSObject();
+                              res.put("path", audio.getAbsolutePath());
+                              res.put("ext", name.substring(name.lastIndexOf('.') + 1));
+                              res.put("title", vi.getTitle());
+                              res.put("duration", vi.getDuration());
+                              call.resolve(res);
+                          } catch (Throwable t) {
+                              String msg = String.valueOf(t.getMessage());
+                              if (msg.length() > 300) msg = msg.substring(0, 300);
+                              call.reject(msg);
+                          }
+                      }
+                  }).start();
+              }
+
+              @PluginMethod
+              public void cleanup(PluginCall call) {
+                  File[] fs = dir().listFiles();
+                  if (fs != null) for (File f : fs) f.delete();
+                  call.resolve();
+              }
+          }
+          JAVAEOF
+          cat > $J/MainActivity.java <<'JAVAEOF'
+          package com.sonyook.singcoach;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(YtAudioPlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          JAVAEOF
+          sed -i 's#minSdkVersion = .*#minSdkVersion = 24#' android/variables.gradle
+          sed -i 's#<application#<application android:extractNativeLibs="true"#' android/app/src/main/AndroidManifest.xml
+          sed -i '0,/^dependencies {/s##dependencies {\n    implementation "io.github.junkfood02.youtubedl-android:library:0.17.4"#' android/app/build.gradle
+          sed -i '0,/^android {/s##android {\n    packagingOptions { jniLibs { useLegacyPackaging = true } }#' android/app/build.gradle
           npx cap sync android
 
       - name: APK 빌드
