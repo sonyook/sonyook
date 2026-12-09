@@ -1,0 +1,108 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - index.html
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: 서명 키 준비 (업데이트 설치용 고정 키)
+        run: |
+          mkdir -p ~/.android
+          base64 -d > ~/.android/debug.keystore <<'KEYEOF'
+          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
+          KEYEOF
+
+      - name: 앱 프로젝트 만들기
+        run: |
+          mkdir app && cd app
+          npm init -y
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          mkdir www
+          cp ../index.html www/index.html
+          npx cap init SingCoach com.sonyook.singcoach --web-dir www
+          npx cap add android
+          sed -i 's#<string name="app_name">.*</string>#<string name="app_name">노래 연습 코치</string>#' android/app/src/main/res/values/strings.xml
+          sed -i 's#</manifest>#<uses-permission android:name="android.permission.RECORD_AUDIO" /><uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" /></manifest>#' android/app/src/main/AndroidManifest.xml
+          npx cap sync android
+
+      - name: APK 빌드
+        run: |
+          cd app/android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: APK 이름 정리
+        run: cp app/android/app/build/outputs/apk/debug/app-debug.apk SingCoach.apk
+
+      - name: 릴리스에 올리기
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: 노래 연습 코치 ${{ github.run_number }}
+          files: SingCoach.apk
+          make_latest: true
